@@ -1,4 +1,5 @@
 import os
+import time
 import unittest
 from os import path
 from tempfile import TemporaryDirectory
@@ -15,7 +16,10 @@ from interferences.DBrequest import DBrequest
 
 
 BUTANOL = "CCCCO"
+BUTANE = "CCCC"
 NOT_OPERA = {"EPA_category", "LD50_mgkg"}
+# One OPERA process is about 50s. Two separate processes are about 100s.
+BATCH_LIMIT_SEC = 80
 SLOW = os.environ.get("CHEMMAPS_SLOW") == "1"
 
 
@@ -112,3 +116,44 @@ class OperaRunTest(unittest.TestCase):
         self.assertEqual(bad, [])
         self.assertAlmostEqual(float(row["MolWeight"]), 74.1, delta=0.2)
         float(row["LogP_pred"])
+
+    def test_compute_desc_batches_two_structures(self):
+        session = {
+            "1": {
+                "SMI_IN": BUTANOL,
+                "SMI_CLEAN": BUTANOL,
+                "INCH": "LRHPLDYGYMQRHN-UHFFFAOYSA-N",
+            },
+            "2": {
+                "SMI_IN": BUTANE,
+                "SMI_CLEAN": BUTANE,
+                "INCH": "IJDNQMDRQITEOD-UHFFFAOYSA-N",
+            },
+        }
+        started = time.perf_counter()
+        with patch("interferences.content.downloadDescFromDB", return_value=0), \
+                patch("interferences.content.DBrequest.addElement", return_value=None):
+            prepared = formatSMILES(session, self.prout)
+            prepared.computeDesc()
+        elapsed = time.perf_counter() - started
+
+        self.assertEqual(prepared.err, 0)
+        self.assertEqual(prepared.ddesc[1]["Descriptor"], "OK")
+        self.assertEqual(prepared.ddesc[2]["Descriptor"], "OK")
+
+        batch_path = self.prout + "opera_batch.csv"
+        self.assertTrue(path.exists(batch_path))
+        with open(batch_path) as handle:
+            self.assertEqual(len(handle.readlines()), 3)
+
+        with open(self.prout + "OPERA.csv") as handle:
+            header = handle.readline().rstrip("\n").split("\t")
+            by_smiles = {}
+            for line in handle:
+                values = line.rstrip("\n").split("\t")
+                row = dict(zip(header, values))
+                by_smiles[row["SMILES"]] = row
+
+        self.assertAlmostEqual(float(by_smiles[BUTANOL]["MolWeight"]), 74.1, delta=0.2)
+        self.assertAlmostEqual(float(by_smiles[BUTANE]["MolWeight"]), 58.1, delta=0.2)
+        self.assertLess(elapsed, BATCH_LIMIT_SEC, "two structures took %.1fs" % elapsed)

@@ -1,5 +1,6 @@
-from .toolbox import loadMatrixToDict, createFolder
+from .toolbox import createFolder
 from .DBrequest import DBrequest
+from django_server.opera_batch import predict_opera
 
 from os import path, remove
 from re import search
@@ -133,6 +134,8 @@ class formatSMILES:
 
         print("HERE2")
         print(self.dclean)
+        ready = {}
+        opera_jobs = []
         for k in self.dclean["IN"].keys():
             dout[k] = {}
             SMICLEAN = self.dclean["OUT"][k]["SMILES"]
@@ -169,50 +172,57 @@ class formatSMILES:
 
                     valDescOPERA = [dopera[descOPERA] if descOPERA in list(dopera.keys()) else "NA"  for descOPERA in ldescOPERA]
                     valDescOPERA = ['-9999' if desc == "NA" or desc == "NaN" else desc for desc in valDescOPERA]
-                    lval1D2D_OPERA = [valDesc1D2D, valDescOPERA]
+                    ready[k] = (SMICLEAN, inch, valDesc1D2D, valDescOPERA)
                 
-                # compute 2D/opera descriptors
+                # compute 2D descriptors, then one OPERA process for every miss
                 elif lval1D2D_OPERA == 0:
                     chemical.computeAll2D()
                     if chemical.err == 1:
                         dout[k]["Descriptor"] = "Error"
                         dout[k]["desc"] = "checkNo.png"
                         self.cDB.addElement("chemical_description_user", ["inchikey", "source_id", "status"], [inch, SMICLEAN, "error"])
-                        lval1D2D_OPERA = []
                     else:
                         #2D descriptor
                         valDesc1D2D = [chemical.all2D[desc1D2D] for desc1D2D in ldesc1D2D]
                         valDesc1D2D = ['-9999' if desc == "NA" else desc for desc in valDesc1D2D]
                         w1D2D = "{" + ",".join(["\"%s\"" % (desc) for desc in valDesc1D2D]) + "}"
+                        opera_jobs.append({
+                            "k": k,
+                            "SMICLEAN": SMICLEAN,
+                            "inch": inch,
+                            "smi": chemical.smi,
+                            "inchikey": chemical.inchikey,
+                            "valDesc1D2D": valDesc1D2D,
+                            "w1D2D": w1D2D,
+                        })
 
-                        # compute OPERA
-                        chemical.computePADEL2DFPandCDK()
-                        chemical.computeOperaDesc()
+        rows = {}
+        if opera_jobs:
+            rows = predict_opera([(job["smi"], job["inchikey"]) for job in opera_jobs], self.prout)
 
-                        if chemical.err == 1:
-                            dout[k]["desc"] = "checkNo.png"
-                            dout[k]["Descriptor"] = "Error"
-                            self.cDB.addElement("chemical_description_user", ["desc_1d2d", "inchikey", "source_id", "status"], [w1D2D, inch, SMICLEAN, "error"])
-                            lval1D2D_OPERA = []
-                        else:
-                            dopera = loadMatrixToDict(chemical.pOPERA, sep = ',')
-                            dopera = dopera[list(dopera.keys())[0]]
+        for job in opera_jobs:
+            k = job["k"]
+            row = rows.get(job["inchikey"])
+            if not row:
+                dout[k]["desc"] = "checkNo.png"
+                dout[k]["Descriptor"] = "Error"
+                self.cDB.addElement("chemical_description_user", ["desc_1d2d", "inchikey", "source_id", "status"], [job["w1D2D"], job["inch"], job["SMICLEAN"], "error"])
+                continue
 
-                            # opera
-                            valDescOPERA = [dopera[descOPERA] if descOPERA in list(dopera.keys()) else "NA"  for descOPERA in ldescOPERA]
-                            valDescOPERA = ['-9999' if desc == "NA" or desc == "NaN" else desc for desc in valDescOPERA]
-                            wOPERA = "{" + ",".join(["\"%s\"" % (desc) for desc in valDescOPERA]) + "}"
-                            
-                            # add everything in user
-                            self.cDB.addElement("chemical_description_user", ["desc_opera", "desc_1d2d", "inchikey", "source_id", "status"], [wOPERA, w1D2D, inch, SMICLEAN, "user"])
-                            lval1D2D_OPERA = [valDesc1D2D, valDescOPERA]
-                
-                
-                if lval1D2D_OPERA != []:
-                    dout[k]["Descriptor"] = "OK"
-                    dout[k]["desc"] = "checkOK.png"
-                    filout2D.write("%i\t%s\t%s\t%s\n"%(k, SMICLEAN, inch, "\t".join([str(d) for d in lval1D2D_OPERA[0]])))
-                    filoutOPERA.write("%i\t%s\t%s\n" % (k, SMICLEAN, "\t".join([str(d) for d in lval1D2D_OPERA[1]])))
+            valDescOPERA = [row[descOPERA] if descOPERA in row else "NA" for descOPERA in ldescOPERA]
+            valDescOPERA = ['-9999' if desc == "NA" or desc == "NaN" else desc for desc in valDescOPERA]
+            wOPERA = "{" + ",".join(["\"%s\"" % (desc) for desc in valDescOPERA]) + "}"
+            self.cDB.addElement("chemical_description_user", ["desc_opera", "desc_1d2d", "inchikey", "source_id", "status"], [wOPERA, job["w1D2D"], job["inch"], job["SMICLEAN"], "user"])
+            ready[k] = (job["SMICLEAN"], job["inch"], job["valDesc1D2D"], valDescOPERA)
+
+        for k in self.dclean["IN"].keys():
+            if k not in ready:
+                continue
+            SMICLEAN, inch, valDesc1D2D, valDescOPERA = ready[k]
+            dout[k]["Descriptor"] = "OK"
+            dout[k]["desc"] = "checkOK.png"
+            filout2D.write("%i\t%s\t%s\t%s\n"%(k, SMICLEAN, inch, "\t".join([str(d) for d in valDesc1D2D])))
+            filoutOPERA.write("%i\t%s\t%s\n" % (k, SMICLEAN, "\t".join([str(d) for d in valDescOPERA])))
                 
         filout2D.close()
         filoutOPERA.close()
