@@ -9,11 +9,9 @@ class FormTest(unittest.TestCase):
         support.ensure_django()
         from chemmaps.forms import descDSSToxMapChoice
         from interferences.forms import QSARModelChoice
-        from toolchem.forms import updateForm
 
         cls.dsstox = descDSSToxMapChoice
         cls.model = QSARModelChoice
-        cls.update = updateForm
 
     def test_dsstox_accepts_logp(self):
         form = self.dsstox(data={"desc": ["LogP_pred"], "chem": "CCCCO"})
@@ -26,4 +24,3 @@ class FormTest(unittest.TestCase):
 
     def test_other_forms_construct(self):
         self.assertIsNotNone(self.model())
-        self.assertIsNotNone(self.update())

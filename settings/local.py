@@ -12,6 +12,8 @@ https://docs.djangoproject.com/en/2.2/ref/settings/
 
 import os
 
+from django_server.db_config import django_database_settings, temp_root
+
 # project path origin
 PROJECT_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 PROJECT_ROOT = os.path.abspath(os.path.join(PROJECT_PATH, os.pardir))
@@ -51,7 +53,7 @@ INSTALLED_APPS = [
     'chemmaps',
     'interferences',
     'bodymap',
-    'toolchem',
+    'dbbuild',
     'fontawesomefree',
     'corsheaders',
 ]
@@ -91,19 +93,16 @@ WSGI_APPLICATION = 'django_server.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/2.2/ref/settings/#databases
 
-DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.postgresql',
-        'HOST':  'localhost',
-        'USER': 'postgres',
-        'PASSWORD': 'postgres',
-        'PORT': 5432,
-        'NAME': 'chemmaps_dev',
-    }
-}
+DATABASES = {'default': django_database_settings()}
 
 
-
+# Uploaded SDFs run to several GB. Keep them streaming to disk next to the
+# other session files instead of buffering in memory.
+FILE_UPLOAD_TEMP_DIR = temp_root()
+FILE_UPLOAD_MAX_MEMORY_SIZE = 2621440
+MEDIA_ROOT = os.path.join(temp_root(), 'dbbuild')
+MEDIA_URL = '/media_dbbuild/'
+os.makedirs(FILE_UPLOAD_TEMP_DIR, exist_ok=True)
 
 # Password validation
 # https://docs.djangoproject.com/en/2.2/ref/settings/#auth-password-validators

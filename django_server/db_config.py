@@ -35,6 +35,17 @@ def temp_root():
     return path.abspath("./temp")
 
 
+def search_path(schema):
+    """
+    Chemistry schema first, public second. The fallback keeps the django_* and
+    auth_* tables reachable while a build schema is active, and resolves the
+    cube extension used by the neighbor queries.
+    """
+    if schema == DEFAULT_SCHEMA:
+        return DEFAULT_SCHEMA
+    return "%s,%s" % (schema, DEFAULT_SCHEMA)
+
+
 def load_postgresql_settings(config_path):
     """
     Returns (connect_kwargs, schema_name) suitable for psycopg2.connect(**connect_kwargs).
@@ -63,5 +74,22 @@ def load_postgresql_settings(config_path):
     connect["dbname"] = dbname
     if "port" in connect:
         connect["port"] = int(str(connect["port"]))
-    connect["options"] = "-c search_path=dbo,%s" % schema
+    connect["options"] = "-c search_path=%s" % search_path(schema)
     return connect, schema
+
+
+def django_database_settings(config_path=None):
+    """
+    DATABASES['default'] built from the same ini the raw SQL layer reads, so the
+    ORM and psycopg2 never land in different databases.
+    """
+    connect, schema = load_postgresql_settings(config_path or database_ini_path())
+    return {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": connect["dbname"],
+        "USER": connect.get("user", ""),
+        "PASSWORD": connect.get("password", ""),
+        "HOST": connect.get("host", ""),
+        "PORT": str(connect.get("port", "")),
+        "OPTIONS": {"options": "-c search_path=%s" % search_path(schema)},
+    }

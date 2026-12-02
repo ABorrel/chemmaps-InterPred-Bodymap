@@ -1,6 +1,6 @@
-from os import path, remove
-from subprocess import run
-from .toolbox import loadMatrixToDict, loadMatrixInfoToDict, convertSMILEStoINCHIKEY, loadMap1D2D3D
+from os import path
+from .toolbox import loadMatrixToDict, loadMatrixInfoToDict, convertSMILEStoINCHIKEY
+from django_server.projection import ProjectionError, place_structure
 from .DBrequest import DBrequest, quote_columns
 from .uploadMap import loadingMap
 
@@ -409,70 +409,48 @@ class JSbuilder:
             filout.write("".join(llines))
             filout.close()
 
-            # generate coords
-            # remove coord in case of reload
-            p1D2Dcoord = self.prout + "coord1D2D.csv"
-            p3Dcoord = self.prout + "coord3D.csv"
-            try: remove(p1D2Dcoord)
-            except:pass
-            try: remove(p3Dcoord)
-            except:pass
-
-            script = path.join(path.dirname(__file__), "Rscripts", "addonMap.R")
             try:
-                args = [
-                    "Rscript",
-                    _inside(path.join(path.dirname(__file__), "Rscripts"), script),
+                dcoords = place_structure(
                     _inside(self.prout, p1D2D),
                     _inside(self.prout, p3D),
                     _inside(self.pMap, self.pMap + "1D2Dscaling.csv"),
                     _inside(self.pMap, self.pMap + "3Dscaling.csv"),
                     _inside(self.pMap, self.pMap + "CP1D2D.csv"),
                     _inside(self.pMap, self.pMap + "CP3D.csv"),
-                    _inside(self.prout, self.prout),
-                ]
-            except ValueError:
+                )
+            except (ValueError, ProjectionError, OSError):
                 self.err = 1
                 return "ERROR"
-            completed = run(args, check=False)
-            if completed.returncode != 0:
+            if not dcoords:
                 self.err = 1
+                self.inDB = 1
                 return "ERROR"
-
-            if path.exists(p1D2Dcoord) and path.exists(p3Dcoord):
-                dcoords = loadMap1D2D3D(p1D2Dcoord, p3Dcoord)
-                #print(dcoords)
-                if dcoords == {}:
-                    self.err = 1
-                    self.inDB = 1
-                    return "ERROR"
-                ddesc1D2D = loadMatrixToDict(p1D2D)
-                #desc3D = loadMatrixToDict(p3D)
-                for ID in dcoords.keys():
-                    self.dchemAdd["coord"][ID] = {}
-                    self.dchemAdd["coord"][ID] = dcoords[ID]
-                    inchikey = ddesc1D2D[ID]["inchikey"]
-                    dim1d2d = _float_array([dcoords[ID][0], dcoords[ID][1]])
-                    dim3d = _float_array([dcoords[ID][2]])
-                    cube = _float_array([dcoords[ID][0], dcoords[ID][1], dcoords[ID][2]])
-                    counted = self.cDB.execCMD(
-                        "SELECT count(*) FROM chemical_description_user WHERE inchikey = %s AND map_name = %s",
-                        [inchikey, self.nameMap],
+            ddesc1D2D = loadMatrixToDict(p1D2D)
+            for ID in dcoords.keys():
+                self.dchemAdd["coord"][ID] = {}
+                self.dchemAdd["coord"][ID] = dcoords[ID]
+                inchikey = ddesc1D2D[ID]["inchikey"]
+                dim1d2d = _float_array([dcoords[ID][0], dcoords[ID][1]])
+                dim3d = _float_array([dcoords[ID][2]])
+                cube = _float_array([dcoords[ID][0], dcoords[ID][1], dcoords[ID][2]])
+                counted = self.cDB.execCMD(
+                    "SELECT count(*) FROM chemical_description_user WHERE inchikey = %s AND map_name = %s",
+                    [inchikey, self.nameMap],
+                )
+                included = int(counted[0][0]) if isinstance(counted, list) and counted else 0
+                if included == 0:
+                    self.cDB.verbose = 0
+                    self.cDB.addElement(
+                        "chemical_description_user",
+                        ["source_id", "dim1d2d", "dim3d", "d3_cube", "inchikey", "map_name", "status"],
+                        [ddesc1D2D[ID]["SMILES"], dim1d2d, dim3d, cube, inchikey, self.nameMap, "user"],
                     )
-                    included = int(counted[0][0]) if isinstance(counted, list) and counted else 0
-                    if included == 0:
-                        self.cDB.verbose = 0
-                        self.cDB.addElement(
-                            "chemical_description_user",
-                            ["source_id", "dim1d2d", "dim3d", "d3_cube", "inchikey", "map_name", "status"],
-                            [ddesc1D2D[ID]["SMILES"], dim1d2d, dim3d, cube, inchikey, self.nameMap, "user"],
-                        )
-                    else:
-                        self.cDB.updateElement(
-                            "UPDATE chemical_description_user SET dim1d2d = %s, dim3d = %s, d3_cube = %s "
-                            "WHERE inchikey = %s AND map_name = %s",
-                            [dim1d2d, dim3d, cube, inchikey, self.nameMap],
-                        )
+                else:
+                    self.cDB.updateElement(
+                        "UPDATE chemical_description_user SET dim1d2d = %s, dim3d = %s, d3_cube = %s "
+                        "WHERE inchikey = %s AND map_name = %s",
+                        [dim1d2d, dim3d, cube, inchikey, self.nameMap],
+                    )
                     
 
     def findneighbor(self, nbneighbor=20):

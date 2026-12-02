@@ -1,16 +1,56 @@
 #!/bin/bash
 # Build chemmaps_dev as a stable 20% chemical sample of chemmaps_local.
 # Does not stop Postgres or write to the production database.
+#
+# Usage: sample-dev-db.sh [--schema NAME ...] [--replace]
+#   --schema   sample this schema instead of public and update_public.
+#              Repeatable. A finished build schema is named chem_YYYYMMDD.
+#   --replace  drop chemmaps_dev first instead of refusing to touch it.
 set -euo pipefail
 
 SRC=chemmaps_local
 DST=chemmaps_dev
 PORT=5432
 PSQL=(psql -U postgres -p "$PORT" -v ON_ERROR_STOP=1)
+SCHEMAS=()
+REPLACE=0
+
+while (( $# )); do
+  case "$1" in
+    --schema)
+      [[ $# -ge 2 ]] || { echo "--schema needs a name" >&2; exit 2; }
+      SCHEMAS+=("$2")
+      shift 2
+      ;;
+    --replace) REPLACE=1; shift ;;
+    *) echo "Unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+if (( ${#SCHEMAS[@]} == 0 )); then
+  SCHEMAS=(public update_public)
+fi
+
+for schema in "${SCHEMAS[@]}"; do
+  if [[ ! "$schema" =~ ^[a-z_][a-z0-9_]*$ ]]; then
+    echo "Refusing schema name: ${schema}" >&2
+    exit 2
+  fi
+  if [[ "$("${PSQL[@]}" -d "$SRC" -tAc \
+    "SELECT 1 FROM information_schema.schemata WHERE schema_name='${schema}'")" != "1" ]]; then
+    echo "Schema ${schema} is not in ${SRC}." >&2
+    exit 1
+  fi
+done
 
 if [[ "$("${PSQL[@]}" -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='${DST}'")" == "1" ]]; then
-  echo "Database ${DST} already exists. Refusing to replace it." >&2
-  exit 1
+  if (( REPLACE )); then
+    echo "Dropping ${DST}"
+    "${PSQL[@]}" -d postgres -c "DROP DATABASE ${DST};"
+  else
+    echo "Database ${DST} already exists. Re-run with --replace to rebuild it." >&2
+    exit 1
+  fi
 fi
 
 avail_kb=$(df -Pk /home | awk 'NR==2 {print $4}')
@@ -26,20 +66,22 @@ echo "Loading schema from ${SRC}"
 pg_dump -U postgres -p "$PORT" -d "$SRC" --schema-only --no-owner --no-acl \
   | "${PSQL[@]}" -d "$DST"
 
+SCHEMA_LIST=$(printf "'%s'," "${SCHEMAS[@]}"); SCHEMA_LIST=${SCHEMA_LIST%,}
+
 echo "Disabling triggers on ${DST} for the load"
-"${PSQL[@]}" -d "$DST" <<'SQL'
-DO $$
+"${PSQL[@]}" -d "$DST" <<SQL
+DO \$\$
 DECLARE r record;
 BEGIN
   FOR r IN
     SELECT n.nspname, c.relname
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE c.relkind = 'r' AND n.nspname IN ('public', 'update_public')
+    WHERE c.relkind = 'r' AND n.nspname IN (${SCHEMA_LIST})
   LOOP
     EXECUTE format('ALTER TABLE %I.%I DISABLE TRIGGER ALL', r.nspname, r.relname);
   END LOOP;
-END $$;
+END \$\$;
 SQL
 
 table_exists() {
@@ -100,7 +142,7 @@ DJANGO_TABLES=(
   django_migrations
 )
 
-for schema in public update_public; do
+for schema in "${SCHEMAS[@]}"; do
   echo "Full reference tables in ${schema}"
   for table in "${FULL_TABLES[@]}"; do
     if table_exists "$schema" "$table"; then
@@ -116,7 +158,7 @@ for table in "${DJANGO_TABLES[@]}"; do
   fi
 done
 
-for schema in public update_public; do
+for schema in "${SCHEMAS[@]}"; do
   echo "20% chemical sample in ${schema}"
   pred=$(sample_where c)
   copy_select "$schema" chemicals "SELECT c.* FROM ${schema}.chemicals c WHERE ${pred}"
@@ -155,24 +197,24 @@ for schema in public update_public; do
 done
 
 echo "Re-enabling triggers"
-"${PSQL[@]}" -d "$DST" <<'SQL'
-DO $$
+"${PSQL[@]}" -d "$DST" <<SQL
+DO \$\$
 DECLARE r record;
 BEGIN
   FOR r IN
     SELECT n.nspname, c.relname
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE c.relkind = 'r' AND n.nspname IN ('public', 'update_public')
+    WHERE c.relkind = 'r' AND n.nspname IN (${SCHEMA_LIST})
   LOOP
     EXECUTE format('ALTER TABLE %I.%I ENABLE TRIGGER ALL', r.nspname, r.relname);
   END LOOP;
-END $$;
+END \$\$;
 SQL
 
 echo "Resetting sequences"
-"${PSQL[@]}" -d "$DST" <<'SQL'
-DO $$
+"${PSQL[@]}" -d "$DST" <<SQL
+DO \$\$
 DECLARE
   r record;
   seq text;
@@ -183,7 +225,7 @@ BEGIN
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
     JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-    WHERE c.relkind = 'r' AND n.nspname IN ('public', 'update_public')
+    WHERE c.relkind = 'r' AND n.nspname IN (${SCHEMA_LIST})
   LOOP
     seq := pg_get_serial_sequence(format('%I.%I', r.s, r.t), r.col);
     IF seq IS NOT NULL THEN
@@ -193,12 +235,12 @@ BEGIN
       END IF;
     END IF;
   END LOOP;
-END $$;
+END \$\$;
 SQL
 
 echo "Refreshing materialized views"
 "${PSQL[@]}" -d "$DST" -tAc \
-  "SELECT schemaname || '.' || matviewname FROM pg_matviews WHERE schemaname IN ('public', 'update_public') ORDER BY 1" \
+  "SELECT schemaname || '.' || matviewname FROM pg_matviews WHERE schemaname IN (${SCHEMA_LIST}) ORDER BY 1" \
   | while read -r view; do
       [[ -z "$view" ]] && continue
       echo "  REFRESH ${view}"
@@ -209,8 +251,11 @@ echo "ANALYZE"
 "${PSQL[@]}" -d "$DST" -c "ANALYZE;"
 
 echo "Sample check"
-"${PSQL[@]}" -d "$DST" -c \
-  "SELECT map_name, count(*) FROM public.chemical_description GROUP BY 1 ORDER BY 1;"
+for schema in "${SCHEMAS[@]}"; do
+  "${PSQL[@]}" -d "$DST" -c \
+    "SELECT '${schema}' AS schema, map_name, count(*) FROM ${schema}.chemical_description GROUP BY 1, 2 ORDER BY 2;"
+done
 "${PSQL[@]}" -d "$DST" -c \
   "SELECT pg_size_pretty(pg_database_size('${DST}')) AS dev_size;"
 echo "Done."
+echo "Point a dev database.ini at database=${DST} with schema=${SCHEMAS[0]} to serve this sample."

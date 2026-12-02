@@ -26,8 +26,23 @@ class DatabaseConfigTest(unittest.TestCase):
         self.assertEqual(connect["dbname"], "chemmaps_dev")
         self.assertEqual(connect["port"], 5432)
         self.assertEqual(schema, "public")
-        self.assertIn("search_path=dbo,public", connect["options"])
+        self.assertIn("search_path=public", connect["options"])
         self.assertNotIn("database", connect)
+
+    def test_build_schema_keeps_public_as_fallback(self):
+        with TemporaryDirectory() as folder:
+            config = path.join(folder, "database.ini")
+            with open(config, "w") as handle:
+                handle.write(
+                    "[postgresql]\n"
+                    "host=127.0.0.1\n"
+                    "database=chemmaps_dev\n"
+                    "user=postgres\n"
+                    "schema=chem_20261201\n"
+                )
+            connect, schema = load_postgresql_settings(config)
+        self.assertEqual(schema, "chem_20261201")
+        self.assertIn("search_path=chem_20261201,public", connect["options"])
 
     def test_missing_file_raises(self):
         with self.assertRaises(Exception):

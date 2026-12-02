@@ -1,15 +1,20 @@
 ./static/chemmaps/png/*
 ./static/bodymap/mapping/*
-**/admin/**
+./static/admin/**
 *tar.gz
 ./database.init
 
 
 ./chemmaps/temp/*
 ./interferences/temp/*
+
+# Uploaded source files, build work folders and build logs.
+/temp/
+/static/chemmaps/map/*/chem_*/
 ./public/
 **/__pycache__/**
 
 **/settings/production.py
+database.ini.*.bak
 
 .cursor/
