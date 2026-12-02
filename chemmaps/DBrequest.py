@@ -2,7 +2,7 @@ import re
 
 import psycopg2
 
-from django_server.db_config import database_ini_path, load_postgresql_settings
+from django_server.db_config import database_ini_path, resolve_schema
 
 
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -95,7 +95,7 @@ class DBrequest:
 
     def config(self, section="postgresql"):
         del section
-        self.connect_kwargs, self.schema = load_postgresql_settings(self.dbconfig)
+        self.connect_kwargs, self.schema = resolve_schema(self.dbconfig)
         self.params = dict(self.connect_kwargs)
         quote_ident(self.schema)
 

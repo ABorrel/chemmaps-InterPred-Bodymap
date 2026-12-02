@@ -3,9 +3,12 @@
 #
 # Usage: promote-schema.sh SCHEMA [--ini PATH] [--restart]
 #   SCHEMA     the schema a build produced, for example chem_20261201
-#   --ini      database.ini to repoint. Defaults to the dev one next to this
-#              repository; pass /home/alexb/database.ini for production.
-#   --restart  restart the chemmaps gunicorn master afterwards.
+#   --ini      database.ini of the installation. Defaults to the dev one next
+#              to this repository; pass /home/alexb/database.ini for production.
+#              The database named in that file stores the live schema. The
+#              file itself is not rewritten.
+#   --restart  restart the chemmaps gunicorn master afterwards. A restart is
+#              not required: the next connection reads the new schema.
 #
 # The previous schema is left in the database untouched, so rolling back is
 # this same script with the old schema name.
@@ -50,13 +53,16 @@ read_ini() {
 DB_NAME=$(read_ini '(database|dbname)')
 DB_PORT=$(read_ini 'port')
 DB_USER=$(read_ini 'user')
-CURRENT=$(read_ini 'schema')
+INI_SCHEMA=$(read_ini 'schema')
 PSQL=(psql -U "${DB_USER:-postgres}" -p "${DB_PORT:-5432}" -d "$DB_NAME" -v ON_ERROR_STOP=1)
 
-if [[ "$CURRENT" == "$SCHEMA" ]]; then
-  echo "${INI} already serves ${SCHEMA}."
+POINTED=$("${PSQL[@]}" -tAc "SELECT schema_name FROM public.chemmaps_active_schema" 2>/dev/null || true)
+POINTED="${POINTED//[[:space:]]/}"
+if [[ -n "$POINTED" && "$POINTED" == "$SCHEMA" ]]; then
+  echo "${DB_NAME} already serves ${SCHEMA}."
   exit 0
 fi
+CURRENT="${POINTED:-${INI_SCHEMA:-public}}"
 
 echo "Checking ${SCHEMA} in ${DB_NAME}"
 if [[ "$("${PSQL[@]}" -tAc \
@@ -93,13 +99,16 @@ for map in "${MAPS[@]}"; do
   echo "Installed the ${map} projection from ${SCHEMA}"
 done
 
-cp -p "$INI" "${INI}.${STAMP}.bak"
-if [[ -n "$CURRENT" ]]; then
-  sed -i "s/^schema=.*/schema=${SCHEMA}/" "$INI"
-else
-  printf 'schema=%s\n' "$SCHEMA" >> "$INI"
-fi
-echo "${INI}: schema ${CURRENT:-public} -> ${SCHEMA} (backup ${INI}.${STAMP}.bak)"
+"${PSQL[@]}" <<SQL
+CREATE TABLE IF NOT EXISTS public.chemmaps_active_schema (
+  singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+  schema_name text NOT NULL
+);
+INSERT INTO public.chemmaps_active_schema (singleton, schema_name)
+VALUES (TRUE, '${SCHEMA}')
+ON CONFLICT (singleton) DO UPDATE SET schema_name = EXCLUDED.schema_name;
+SQL
+echo "${DB_NAME}: schema ${CURRENT} -> ${SCHEMA}"
 
 echo "Refreshing materialized views in ${SCHEMA}"
 "${PSQL[@]}" -tAc \
@@ -120,8 +129,7 @@ if (( RESTART )); then
     >/home/alexb/gunicorn.log 2>&1 &
   echo "Gunicorn restarted on ${SCHEMA}."
 else
-  echo "Processes already running still hold the old schema. Restart to pick up ${SCHEMA}:"
-  echo "  $0 ${SCHEMA} --ini ${INI} --restart"
+  echo "The next connection to ${DB_NAME} serves ${SCHEMA}."
 fi
 
-echo "Rollback: $0 ${CURRENT:-public} --ini ${INI} --restart"
+echo "Rollback: $0 ${CURRENT} --ini ${INI}"

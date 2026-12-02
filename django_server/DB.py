@@ -1,6 +1,6 @@
 import psycopg2
 
-from django_server.db_config import database_ini_path, load_postgresql_settings
+from django_server.db_config import database_ini_path, resolve_schema
 
 
 class DB:
@@ -13,7 +13,7 @@ class DB:
 
     def config(self, section="postgresql"):
         del section  # retained for callers; always use postgresql section file layout
-        self.connect_kwargs, self.schema = load_postgresql_settings(self.dbconfig)
+        self.connect_kwargs, self.schema = resolve_schema(self.dbconfig)
         self.params = dict(self.connect_kwargs)
 
     def connOpen(self):

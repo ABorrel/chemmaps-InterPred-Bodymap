@@ -13,7 +13,7 @@ from psycopg2.extras import execute_values
 
 from django_server.db_config import (
     database_ini_path,
-    load_postgresql_settings,
+    resolve_schema,
     search_path,
 )
 
@@ -62,7 +62,7 @@ class BuildDB:
 
     def __init__(self, schema=None, config_path=None):
         self.config_path = config_path or database_ini_path()
-        self.connect_kwargs, active_schema = load_postgresql_settings(self.config_path)
+        self.connect_kwargs, active_schema = resolve_schema(self.config_path)
         self.active_schema = quote_schema(active_schema)
         self.schema = quote_schema(schema) if schema else self.active_schema
         self.conn = None
