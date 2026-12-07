@@ -3,13 +3,18 @@ Load the uploaded sources into the build schema, then carry over everything the
 active schema already knows about the same structures.
 """
 
+import zipfile
+
 from CompDesc import CompDesc
 from django.db.models import Case, Value, When
 
 from ..models import SourceFile
 from ..parseSources import (
+    DRUGBANK_PROPERTY_NAMES,
     SourceError,
+    is_drugbank_xml,
     read_drugbank_sdf,
+    read_drugbank_xml,
     read_dsstox_sdf,
     read_dtxsid_list,
     sdf_property_names,
@@ -118,35 +123,43 @@ def _insert_properties(db, rows):
 
 
 def _load_drugbank_properties(context, path):
-    """Fill chem_prop_drugbank_name and chem_prop_drugbank_value from the SDF."""
+    """Fill chem_prop_drugbank_name and chem_prop_drugbank_value."""
     db = context.db
+    xml = is_drugbank_xml(path)
     names = db.names("chem_prop_drugbank_name")
     if not names:
-        names = sdf_property_names(path)
+        names = list(DRUGBANK_PROPERTY_NAMES) if xml else sdf_property_names(path)
         db.run_many(
             "INSERT INTO %s (name) VALUES %%s" % db.relation("chem_prop_drugbank_name"),
             [(name,) for name in names],
         )
-    # The name table is carried over from the active schema, so a release that
-    # renamed its tags would quietly store NA everywhere. Say how many matched.
-    present = len(set(names) & set(sdf_property_names(path)))
-    context.log("drugbank properties: %d of %d names found in the SDF" % (present, len(names)))
+    if xml:
+        reader = read_drugbank_xml(path)
+    else:
+        # The name table is carried over from the active schema, so a release that
+        # renamed its tags would quietly store NA everywhere. Say how many matched.
+        present = len(set(names) & set(sdf_property_names(path)))
+        context.log("drugbank properties: %d of %d names found in the SDF" % (present, len(names)))
+        reader = read_drugbank_sdf(path, property_names=names)
 
     rows = []
     written = 0
-    for record in read_drugbank_sdf(path, property_names=names):
+    found = set()
+    for record in reader:
         values = record["properties"]
-        rows.append(
-            (
-                record["drugbank_id"],
-                [str(values.get(name, "NA") or "NA") for name in names],
-            )
-        )
+        stored = [str(values.get(name, "NA") or "NA") for name in names]
+        if xml:
+            found.update(name for name, value in zip(names, stored) if value != "NA")
+        rows.append((record["drugbank_id"], stored))
         if len(rows) >= CHUNK:
             written += _insert_properties(db, rows)
             rows = []
     if rows:
         written += _insert_properties(db, rows)
+    if xml:
+        context.log(
+            "drugbank properties: %d of %d names found in the XML" % (len(found), len(names))
+        )
     return written
 
 
@@ -160,15 +173,17 @@ def load_chemicals(context):
     for source in context.run.sources.order_by(LOAD_ORDER):
         path = source.upload.path
         if source.kind == SourceFile.DSSTOX_SDF:
-            context.start_source("DSSTox SDF")
+            context.start_source("DSSTox zip" if zipfile.is_zipfile(path) else "DSSTox SDF")
             loaded, skipped = _load_sdf(
                 context, source, read_dsstox_sdf(path), "dsstox_id", "dsstox"
             )
             notes.append("dsstox %d loaded, %d without a QSAR-ready structure" % (loaded, skipped))
         elif source.kind == SourceFile.DRUGBANK_SDF:
-            context.start_source("DrugBank SDF")
+            xml = is_drugbank_xml(path)
+            context.start_source("DrugBank XML" if xml else "DrugBank SDF")
+            reader = read_drugbank_xml(path) if xml else read_drugbank_sdf(path)
             loaded, skipped = _load_sdf(
-                context, source, read_drugbank_sdf(path), "drugbank_id", "drugbank"
+                context, source, reader, "drugbank_id", "drugbank"
             )
             written = _load_drugbank_properties(context, path)
             notes.append(

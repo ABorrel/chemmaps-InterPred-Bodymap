@@ -4,10 +4,14 @@ InterPred models.
 
 Each one selects only rows whose output column is still null, so a rerun picks
 up where the last one stopped. Descriptors and OPERA fan out over worker
-processes; the chunk each worker returns is committed before the next starts.
+processes. A finished descriptor is stored immediately, so one slow structure
+does not hold the count for the others.
 """
 
-from os import listdir, path, system
+from multiprocessing import get_context
+from multiprocessing.connection import wait
+from os import listdir, path, remove, system
+from time import monotonic
 
 from CompDesc import CompDesc
 from numpy import average, std
@@ -22,6 +26,9 @@ from django_server.opera_batch import predict_opera
 # to amortise that and small enough to commit often.
 DESC_CHUNK = 500
 OPERA_CHUNK = 400
+# Order-10 connectivity indexes enumerate every path. A dense cluster never
+# returns, and the chunk cannot commit until every structure in it does.
+DESC_TIMEOUT = 120
 NA = ("NA", "NaN", "nan", "", None)
 
 
@@ -55,6 +62,14 @@ def _chunks(rows, size):
         yield rows[start : start + size]
 
 
+def _discard_partial(folder, inchikey):
+    for relative in ("2D/%s.csv", "3D/%s.csv", "SDF3D/%s.sdf", "MOLCLEAN/%s.mol"):
+        try:
+            remove(path.join(folder, relative % inchikey))
+        except OSError:
+            pass
+
+
 def _descriptor_worker(payload):
     """Runs in a worker process. Returns (inchikey, 1d2d values, 3d values)."""
     smiles, inchikey, folder, names_2d, names_3d = payload
@@ -82,6 +97,83 @@ def _descriptor_worker(payload):
     return inchikey, values_2d, values_3d
 
 
+def _descriptor_entry(payload, connection):
+    try:
+        result = _descriptor_worker(payload)
+    except Exception:
+        result = (payload[1], None, None)
+    try:
+        connection.send(result)
+    except Exception:
+        pass
+    connection.close()
+
+
+def _take_result(process, parent_conn, item):
+    """Collect one worker. Kill it when the descriptor call is still running."""
+    inchikey, folder = item[1], item[2]
+    if process.is_alive():
+        process.kill()
+        process.join()
+        parent_conn.close()
+        _discard_partial(folder, inchikey)
+        return inchikey, None, None
+    process.join()
+    try:
+        result = parent_conn.recv() if parent_conn.poll() else (inchikey, None, None)
+    except Exception:
+        result = (inchikey, None, None)
+    parent_conn.close()
+    return result
+
+
+def _descriptor_map(payload, jobs, timeout, on_item=None):
+    """
+    Keep `jobs` workers busy. A finished structure is handed back immediately,
+    so one call stuck in RDKit does not hold the counts for the others.
+    """
+    ctx = get_context("fork")
+    width = max(jobs, 1)
+    results = [None] * len(payload)
+    running = []
+    next_index = 0
+
+    def launch():
+        nonlocal next_index
+        parent_conn, child_conn = ctx.Pipe(duplex=False)
+        process = ctx.Process(
+            target=_descriptor_entry, args=(payload[next_index], child_conn)
+        )
+        process.start()
+        child_conn.close()
+        running.append((next_index, process, parent_conn, payload[next_index], monotonic()))
+        next_index += 1
+
+    while next_index < len(payload) or running:
+        while len(running) < width and next_index < len(payload):
+            launch()
+        if not running:
+            break
+        remaining = min(timeout - (monotonic() - started) for _i, _p, _c, _item, started in running)
+        wait([process.sentinel for _i, process, _c, _item, _s in running], timeout=max(0, remaining))
+        now = monotonic()
+        still = []
+        finished = []
+        for record in running:
+            _index, process, _conn, _item, started = record
+            if process.is_alive() and (now - started) < timeout:
+                still.append(record)
+            else:
+                finished.append(record)
+        running = still
+        for item_index, process, parent_conn, item, started in finished:
+            result = _take_result(process, parent_conn, item)
+            results[item_index] = result
+            if on_item is not None:
+                on_item(result)
+    return results
+
+
 def descriptors(context):
     db = context.db
     names_2d = db.names("chem_descriptor_1d2d_name")
@@ -89,49 +181,49 @@ def descriptors(context):
     if not names_2d:
         raise RuntimeError("chem_descriptor_1d2d_name is empty in %s" % db.schema)
 
+    already = db.count("chemical_description", "desc_1d2d IS NOT NULL")
+    total = db.count("chemical_description")
     pending = _pending(db, "desc_1d2d")
-    context.step.rows_total = len(pending)
-    context.progress(0)
+    context.step.rows_total = total
+    context.progress(already)
     if not pending:
         return "every structure already has descriptors"
 
     done = 0
     failed = 0
     folder = context.subdir("desc")
-    for chunk in _chunks(pending, DESC_CHUNK):
-        payload = [
-            (smiles, inchikey, folder, names_2d, names_3d) for smiles, inchikey in chunk
-        ]
-        results = context.map(_descriptor_worker, payload)
 
-        rows_2d = []
-        rows_3d = []
-        for inchikey, values_2d, values_3d in results:
-            if values_2d is None:
-                failed += 1
-                continue
-            rows_2d.append((inchikey, _array(values_2d)))
-            if values_3d is not None:
-                rows_3d.append((inchikey, _array(values_3d)))
-
-        if rows_2d:
-            db.run_many(
-                "UPDATE %s AS d SET desc_1d2d = v.value::numeric[] "
-                "FROM (VALUES %%s) AS v(inchikey, value) WHERE d.inchikey = v.inchikey"
-                % db.relation("chemical_description"),
-                rows_2d,
-            )
-        if rows_3d:
+    def _store(result):
+        nonlocal done, failed
+        inchikey, values_2d, values_3d = result
+        if values_2d is None:
+            failed += 1
+            return
+        db.run_many(
+            "UPDATE %s AS d SET desc_1d2d = v.value::numeric[] "
+            "FROM (VALUES %%s) AS v(inchikey, value) WHERE d.inchikey = v.inchikey"
+            % db.relation("chemical_description"),
+            [(inchikey, _array(values_2d))],
+        )
+        if values_3d is not None:
             db.run_many(
                 "UPDATE %s AS d SET desc_3d = v.value::numeric[] "
                 "FROM (VALUES %%s) AS v(inchikey, value) WHERE d.inchikey = v.inchikey"
                 % db.relation("chemical_description"),
-                rows_3d,
+                [(inchikey, _array(values_3d))],
             )
-        done += len(rows_2d)
-        context.progress(done)
+        done += 1
+        context.progress(already + done)
 
-    return "%d structures described, %d failed" % (done, failed)
+    for chunk in _chunks(pending, DESC_CHUNK):
+        payload = [
+            (smiles, inchikey, folder, names_2d, names_3d) for smiles, inchikey in chunk
+        ]
+        _descriptor_map(payload, context.jobs, DESC_TIMEOUT, on_item=_store)
+
+    return "%d structures described, %d failed, %d of %d have descriptors" % (
+        done, failed, already + done, total,
+    )
 
 
 def _opera_worker(payload):

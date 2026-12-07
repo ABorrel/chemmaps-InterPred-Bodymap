@@ -1,6 +1,7 @@
 """Readers for the three files the admin uploads."""
 
 import unittest
+import zipfile
 from os import path
 from tempfile import TemporaryDirectory
 
@@ -9,7 +10,9 @@ import support
 support.ensure_django()
 
 from dbbuild.parseSources import (  # noqa: E402  Django has to be set up first
+    SourceError,
     read_drugbank_sdf,
+    read_drugbank_xml,
     read_dsstox_sdf,
     read_dtxsid_list,
     sdf_property_names,
@@ -100,6 +103,36 @@ class DSSToxSDFTest(unittest.TestCase):
 
         self.assertEqual(first["dsstox_id"], "DTXSID0")
 
+    def test_a_zip_is_read_one_sdf_after_another(self):
+        with TemporaryDirectory() as folder:
+            first = write_sdf(folder, [("DTXSID5024219", "Nitrite", "[Na+].[O-]N=O", "14797-65-0")])
+            second = path.join(folder, "later.sdf")
+            with open(first) as handle:
+                body = handle.read()
+            with open(second, "w") as handle:
+                handle.write(
+                    body.replace("DTXSID5024219", "DTXSID7060837").replace("Nitrite", "Propane")
+                )
+            archive_path = path.join(folder, "dsstox.zip")
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.write(second, "b.sdf")
+                archive.write(first, "a.sdf")
+                archive.writestr("readme.txt", "not a structure")
+            records = list(read_dsstox_sdf(archive_path))
+
+        self.assertEqual(
+            [record["dsstox_id"] for record in records],
+            ["DTXSID5024219", "DTXSID7060837"],
+        )
+
+    def test_a_zip_without_an_sdf_is_rejected(self):
+        with TemporaryDirectory() as folder:
+            archive_path = path.join(folder, "empty.zip")
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("readme.txt", "not a structure")
+            with self.assertRaises(SourceError):
+                list(read_dsstox_sdf(archive_path))
+
 
 class DrugBankSDFTest(unittest.TestCase):
     def test_reads_drugbank_identifiers_and_properties(self):
@@ -117,6 +150,91 @@ class DrugBankSDFTest(unittest.TestCase):
         self.assertEqual(records[0]["drugbank_id"], "DB00316")
         self.assertEqual(records[0]["name"], "Acetaminophen")
         self.assertEqual(records[0]["properties"]["GENERIC_NAME"], "Acetaminophen")
+
+
+DRUGBANK_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<drugbank xmlns="http://www.drugbank.ca" version="5.1" exported-on="2020-01-01">
+  <drug type="small molecule" created="2000-01-01" updated="2000-01-01">
+    <drugbank-id primary="true">DB00316</drugbank-id>
+    <drugbank-id>APRD00252</drugbank-id>
+    <name>Acetaminophen</name>
+    <cas-number>103-90-2</cas-number>
+    <groups>
+      <group>approved</group>
+      <group>investigational</group>
+    </groups>
+    <synonyms>
+      <synonym>Paracetamol</synonym>
+    </synonyms>
+    <products>
+      <product><name>Tylenol, extra</name></product>
+    </products>
+    <international-brands>
+      <international-brand><name>Panadol</name></international-brand>
+    </international-brands>
+    <salts>
+      <salt><name>Acetaminophen sodium</name></salt>
+    </salts>
+    <experimental-properties>
+      <property><kind>pKa</kind><value>9.38</value><source>Test</source></property>
+      <property><kind>pKa</kind><value>1.7</value><source>Other</source></property>
+    </experimental-properties>
+    <calculated-properties>
+      <property><kind>SMILES</kind><value>CC(=O)Nc1ccc(O)cc1</value><source>ChemAxon</source></property>
+      <property><kind>logP</kind><value>0.31</value><source>ALOGPS</source></property>
+      <property><kind>Water Solubility</kind><value>4.15e+00 g/l</value><source>ALOGPS</source></property>
+      <property><kind>Molecular Weight</kind><value>151.1626</value><source>ChemAxon</source></property>
+      <property><kind>Veber's Rule</kind><value>0</value><source>ChemAxon</source></property>
+    </calculated-properties>
+  </drug>
+  <drug type="biotech" created="2000-01-01" updated="2000-01-01">
+    <drugbank-id primary="true">DB00001</drugbank-id>
+    <name>Lepirudin</name>
+    <cas-number>138068-37-8</cas-number>
+    <groups><group>approved</group></groups>
+  </drug>
+</drugbank>
+"""
+
+
+class DrugBankXMLTest(unittest.TestCase):
+    def assert_acetaminophen(self, records):
+        self.assertEqual([record["drugbank_id"] for record in records], ["DB00316"])
+        record = records[0]
+        self.assertEqual(record["name"], "Acetaminophen")
+        self.assertEqual(record["casn"], "103-90-2")
+        self.assertEqual(record["smiles_origin"], "CC(=O)Nc1ccc(O)cc1")
+        properties = record["properties"]
+        self.assertEqual(properties["GENERIC_NAME"], "Acetaminophen")
+        self.assertEqual(properties["DRUG_GROUPS"], "approved;investigational")
+        self.assertEqual(properties["SECONDARY_ACCESSION_NUMBERS"], "APRD00252")
+        self.assertEqual(properties["PRODUCTS"], "Tylenol, extra")
+        self.assertEqual(properties["SYNONYMS"], "Paracetamol")
+        self.assertEqual(properties["INTERNATIONAL_BRANDS"], "Panadol")
+        self.assertEqual(properties["SALTS"], "Acetaminophen sodium")
+        self.assertEqual(properties["ALOGPS_LOGP"], "0.31")
+        self.assertEqual(properties["ALOGPS_SOLUBILITY"], "4.15e+00 g/l")
+        self.assertEqual(properties["MOLECULAR_WEIGHT"], "151.1626")
+        self.assertEqual(properties["JCHEM_VEBER_RULE"], "0")
+        self.assertEqual(properties["JCHEM_PKA"], "9.38;1.7")
+        self.assertEqual(properties["JCHEM_FORMAL_CHARGE"], "NA")
+        self.assertEqual(properties["ORIGINAL_SOURCE"], "NA")
+
+    def test_reads_a_bare_xml_file(self):
+        with TemporaryDirectory() as folder:
+            source = path.join(folder, "drugbank.xml")
+            with open(source, "w") as handle:
+                handle.write(DRUGBANK_XML)
+            records = list(read_drugbank_xml(source))
+        self.assert_acetaminophen(records)
+
+    def test_reads_the_xml_inside_a_zip(self):
+        with TemporaryDirectory() as folder:
+            source = path.join(folder, "drugbank.zip")
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("full database.xml", DRUGBANK_XML)
+            records = list(read_drugbank_xml(source))
+        self.assert_acetaminophen(records)
 
 
 class DTXSIDListTest(unittest.TestCase):

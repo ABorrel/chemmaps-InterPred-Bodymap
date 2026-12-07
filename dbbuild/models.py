@@ -10,6 +10,7 @@ currently names, for browsing from the admin.
 from datetime import datetime
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import models
 
 from .DBrequest import quote_schema
@@ -51,7 +52,11 @@ class BuildRun(models.Model):
         (FAILED, "Failed"),
     )
 
-    schema_name = models.CharField(max_length=63, unique=True)
+    schema_name = models.CharField(
+        max_length=63,
+        unique=True,
+        help_text="Lowercase letters, digits, and underscores. Hyphens are stored as underscores. Example: chem_20261202.",
+    )
     status = models.CharField(max_length=16, choices=STATUS, default=DRAFT)
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL
@@ -73,9 +78,28 @@ class BuildRun(models.Model):
     def __str__(self):
         return "%s (%s)" % (self.schema_name, self.status)
 
+    def clean(self):
+        super().clean()
+        # Hyphens are not legal in a schema identifier. Keep the rest of the name.
+        name = (self.schema_name or "").strip().replace("-", "_").lower()
+        self.schema_name = name
+        if not name:
+            return
+        try:
+            quote_schema(name)
+        except ValueError:
+            raise ValidationError({
+                "schema_name": (
+                    "Use lowercase letters, digits, and underscores, "
+                    "for example chem_20261202."
+                ),
+            })
+
     def save(self, *args, **kwargs):
         if not self.schema_name:
             self.schema_name = default_schema_name()
+        else:
+            self.schema_name = self.schema_name.strip().replace("-", "_").lower()
         quote_schema(self.schema_name)
         return super().save(*args, **kwargs)
 
@@ -89,8 +113,8 @@ class SourceFile(models.Model):
     DRUGBANK_SDF = "drugbank_sdf"
     DTXSID_LIST = "dtxsid_list"
     KINDS = (
-        (DSSTOX_SDF, "DSSTox SDF"),
-        (DRUGBANK_SDF, "DrugBank SDF"),
+        (DSSTOX_SDF, "DSSTox SDF or zip"),
+        (DRUGBANK_SDF, "DrugBank XML"),
         (DTXSID_LIST, "DTXSID list"),
     )
 

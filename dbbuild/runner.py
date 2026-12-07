@@ -72,7 +72,7 @@ class BuildContext:
         if rows_done - self._last_progress >= PROGRESS_EVERY or rows_done == 0:
             self._last_progress = rows_done
             self.log("%d of %d" % (rows_done, self.step.rows_total))
-        self.step.save(update_fields=["rows_done"])
+        self.step.save(update_fields=["rows_done", "rows_total"])
 
     def map(self, function, payload, workers=None):
         """
@@ -143,8 +143,9 @@ def run_build(run, jobs=None, only=None, stdout=None):
 
                 step.status = BuildStep.RUNNING
                 step.started_at = timezone.now()
+                step.finished_at = None
                 step.message = ""
-                step.save(update_fields=["status", "started_at", "message"])
+                step.save(update_fields=["status", "started_at", "finished_at", "message"])
 
                 context = BuildContext(run, db, step, jobs, log)
                 context.log("start")

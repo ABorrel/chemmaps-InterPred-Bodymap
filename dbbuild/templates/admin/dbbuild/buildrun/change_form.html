@@ -1,5 +1,49 @@
 {% extends "admin/change_form.html" %}
 
+{% block extrastyle %}
+{{ block.super }}
+<style>
+  .build-progress { margin: 0 0 1.5em; }
+  .build-progress p { margin: 0 0 0.4em; }
+  .build-track {
+    height: 16px;
+    background: #f4f4f4;
+    border: 1px solid #ccc;
+    overflow: hidden;
+  }
+  .build-bar {
+    height: 100%;
+    width: 0;
+    background: #417690;
+  }
+  .build-bar.waiting {
+    width: 100%;
+    background: repeating-linear-gradient(-45deg, #417690, #417690 8px, #79aec8 8px, #79aec8 16px);
+    animation: build-slide 0.8s linear infinite;
+  }
+  .build-step { margin-top: 0.6em; }
+  @keyframes build-slide {
+    from { background-position: 0 0; }
+    to { background-position: 32px 0; }
+  }
+</style>
+{% endblock %}
+
+{% block form_top %}
+<div id="upload-progress" class="build-progress" hidden>
+  <p id="upload-progress-label">Uploading</p>
+  <div class="build-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="upload-progress-track">
+    <div class="build-bar" id="upload-progress-bar"></div>
+  </div>
+</div>
+{% if progress_url %}
+<div id="build-progress" class="build-progress" data-url="{{ progress_url }}" data-status="{{ run_status }}" {% if run_status != "running" %}hidden{% endif %}>
+  <p id="build-progress-label">Build</p>
+  <div id="build-progress-steps"></div>
+</div>
+{% endif %}
+{% endblock %}
+
 {% block submit_buttons_bottom %}
 {{ block.super }}
 {% if show_promote %}
@@ -7,4 +51,147 @@
   <input type="submit" name="_promote" value="Promote this schema">
 </div>
 {% endif %}
+{% endblock %}
+
+{% block admin_change_form_document_ready %}
+{{ block.super }}
+<script>
+(function () {
+  var form = document.getElementById("buildrun_form");
+  var box = document.getElementById("upload-progress");
+  var label = document.getElementById("upload-progress-label");
+  var bar = document.getElementById("upload-progress-bar");
+  var track = document.getElementById("upload-progress-track");
+
+  function showUpload(percent, text, waiting) {
+    box.hidden = false;
+    label.textContent = text;
+    bar.classList.toggle("waiting", waiting);
+    bar.style.width = waiting ? "100%" : percent + "%";
+    track.setAttribute("aria-valuenow", waiting ? "100" : String(percent));
+  }
+
+  if (form && box) {
+    form.addEventListener("submit", function (event) {
+      var chosen = false;
+      form.querySelectorAll("input[type=file]").forEach(function (input) {
+        if (input.files && input.files.length) chosen = true;
+      });
+      if (!chosen) return;
+      event.preventDefault();
+      var data = new FormData(form);
+      if (event.submitter && event.submitter.name) {
+        data.append(event.submitter.name, event.submitter.value);
+      }
+      form.querySelectorAll("input[type=submit]").forEach(function (button) {
+        button.disabled = true;
+      });
+      showUpload(0, "Uploading 0%", false);
+      var xhr = new XMLHttpRequest();
+      xhr.open(form.method || "POST", form.action);
+      xhr.setRequestHeader("X-Requested-With", "XMLHttpRequest");
+      xhr.upload.addEventListener("progress", function (progress) {
+        if (!progress.lengthComputable || !progress.total) return;
+        var percent = Math.round(progress.loaded * 100 / progress.total);
+        showUpload(percent, "Uploading " + percent + "%", false);
+      });
+      xhr.upload.addEventListener("load", function () {
+        showUpload(100, "Checking the file…", true);
+      });
+      xhr.addEventListener("load", function () {
+        var samePage = xhr.responseURL === form.action;
+        if (!samePage && xhr.status >= 200 && xhr.status < 400 && xhr.responseURL) {
+          window.location = xhr.responseURL;
+          return;
+        }
+        document.open();
+        document.write(xhr.responseText);
+        document.close();
+      });
+      xhr.addEventListener("error", function () {
+        showUpload(0, "The upload failed. Save again.", false);
+        form.querySelectorAll("input[type=submit]").forEach(function (button) {
+          button.disabled = false;
+        });
+      });
+      xhr.send(data);
+    });
+  }
+
+  var build = document.getElementById("build-progress");
+  if (!build) return;
+  var stepsBox = document.getElementById("build-progress-steps");
+  var buildLabel = document.getElementById("build-progress-label");
+  var sawRunning = build.getAttribute("data-status") === "running";
+
+  function stepBar(step) {
+    var row = document.createElement("div");
+    row.className = "build-step";
+    var caption = document.createElement("p");
+    var detail = step.status;
+    if (step.rows_total) detail += " " + step.rows_done + " / " + step.rows_total;
+    if (step.message) detail += " — " + step.message;
+    caption.textContent = step.name + ": " + detail;
+    var stepTrack = document.createElement("div");
+    stepTrack.className = "build-track";
+    stepTrack.setAttribute("role", "progressbar");
+    stepTrack.setAttribute("aria-valuemin", "0");
+    stepTrack.setAttribute("aria-valuemax", "100");
+    var stepFill = document.createElement("div");
+    stepFill.className = "build-bar";
+    if (step.percent === null) {
+      stepFill.classList.add("waiting");
+      stepTrack.setAttribute("aria-valuenow", "0");
+    } else {
+      stepFill.style.width = step.percent + "%";
+      stepTrack.setAttribute("aria-valuenow", String(step.percent));
+    }
+    stepTrack.appendChild(stepFill);
+    row.appendChild(caption);
+    row.appendChild(stepTrack);
+    return row;
+  }
+
+  function poll() {
+    fetch(build.getAttribute("data-url"), {headers: {"X-Requested-With": "XMLHttpRequest"}})
+      .then(function (response) { return response.json(); })
+      .then(function (payload) {
+        build.hidden = false;
+        var described = null;
+        (payload.steps || []).forEach(function (step) {
+          if (step.name === "descriptors" && step.message) described = step.message;
+        });
+        buildLabel.textContent = described || ("Build: " + payload.status);
+        stepsBox.textContent = "";
+        (payload.steps || []).forEach(function (step) {
+          stepsBox.appendChild(stepBar(step));
+          document.querySelectorAll(".field-name").forEach(function (cell) {
+            if (cell.textContent.trim() !== step.name) return;
+            var row = cell.closest("tr");
+            if (!row) return;
+            var progress = row.querySelector(".field-progress");
+            var status = row.querySelector(".field-status");
+            var note = row.querySelector(".field-message");
+            if (progress) {
+              progress.textContent = step.rows_total ? (step.rows_done + " / " + step.rows_total) : "";
+            }
+            if (status) status.textContent = step.status;
+            if (note && step.name === "descriptors") note.textContent = step.message || "";
+          });
+        });
+        if (payload.status === "running") {
+          sawRunning = true;
+          window.setTimeout(poll, 2000);
+        } else if (sawRunning) {
+          window.location.reload();
+        }
+      })
+      .catch(function () {
+        window.setTimeout(poll, 5000);
+      });
+  }
+
+  if (sawRunning) poll();
+})();
+</script>
 {% endblock %}
